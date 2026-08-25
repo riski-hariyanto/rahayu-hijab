@@ -1,11 +1,13 @@
 import { defineConfig } from 'vite';
 
-// base HARUS sama persis dengan nama folder di GitHub Pages
-// (https://riski-hariyanto.github.io/rahayu-hijab/) — tanpa ini, semua path asset
-// hasil build (JS/CSS) akan merujuk ke root domain (/assets/...) alih-alih
-// /rahayu-hijab/assets/..., dan tetap 404 di GitHub Pages meskipun dist/ sudah benar.
+// base '/' — untuk deploy di root domain (Vercel/Netlify: hijab-ayu.vercel.app/).
+// CATATAN: kalau nanti pindah/ikut deploy ke GitHub Pages di subfolder
+// (namauser.github.io/rahayu-hijab/), base ini perlu diganti balik ke
+// '/rahayu-hijab/' — base HARUS sama persis dengan path tempat situs benar-benar
+// di-hosting, atau semua asset JS/CSS hasil build akan 404 seperti yang baru
+// terjadi di Vercel.
 export default defineConfig({
-  base: '/rahayu-hijab/',
+  base: '/',
   server: {
     port: 5173
   },
