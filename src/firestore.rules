@@ -1,0 +1,229 @@
+rules_version = '2';
+
+// =====================================================================
+// FIRESTORE SECURITY RULES — Hijab Ayu Reseller & Stock Portal
+// PHASE 1: menegakkan RBAC di server, bukan cuma di JavaScript klien.
+//
+// CARA PASANG:
+//   1. Firebase Console -> Firestore Database -> Rules -> tempel isi file ini -> Publish
+//   2. Atau lewat Firebase CLI: `firebase deploy --only firestore:rules`
+//      (taruh file ini sebagai firestore.rules, referensikan di firebase.json)
+//
+// BATASAN JUJUR (baca sebelum anggap ini "selesai"):
+//   - Rules ini TIDAK bisa memvalidasi bahwa reseller_price/retail_price yang
+//     dipakai di items[] order benar-benar sama dengan dokumen products/variants
+//     terkait — itu perlu membaca banyak dokumen sekaligus dengan get(), yang
+//     mahal & rapuh kalau dilakukan penuh di rules. Untuk validasi harga yang
+//     BENAR-BENAR tidak bisa dipalsukan, cara paling aman adalah pindahkan
+//     pembuatan order ke Cloud Function (callable), bukan write langsung dari
+//     klien. Rules di bawah ini adalah lapisan kedua yang realistis untuk
+//     arsitektur client-only saat ini — bukan pengganti Cloud Function.
+//   - Kredit komisi ke wallet_balance (di collection users) & wallet_tx type
+//     'credit' terjadi lewat transaction klien (completeOrder), bukan Cloud
+//     Function trigger. Rules di bawah membatasi ini seketat mungkin (hanya
+//     boleh terjadi bersamaan dengan transisi order Shipped->Completed, nominal
+//     harus cocok dengan commission_amount di order), tapi cross-document
+//     validation di rules ada batasnya. Migrasi ke Cloud Function tetap jadi
+//     rekomendasi jangka menengah untuk apa pun yang menyentuh uang.
+// =====================================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------- HELPERS ----------
+    function isSignedIn() {
+      return request.auth != null;
+    }
+    function myProfile() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+    function myRole() {
+      return isSignedIn() ? myProfile().role : null;
+    }
+    function isOwner() { return isSignedIn() && myRole() == 'owner'; }
+    function isGudang() { return isSignedIn() && myRole() == 'gudang'; }
+    function isReseller() { return isSignedIn() && myRole() == 'reseller'; }
+    function isStaff() { return isOwner() || isGudang(); } // akses operasional gudang+owner
+    function isSelf(uid) { return isSignedIn() && request.auth.uid == uid; }
+
+    function unchangedExcept(allowedFields) {
+      // true jika field yang berubah antara resource lama & baru adalah SUBSET dari allowedFields
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(allowedFields);
+    }
+
+    // ---------- meta/owner_lock ----------
+    // Dokumen kunci tunggal untuk mencegah race condition auto-promosi owner.
+    // Sekali diklaim (claimed:true), TIDAK BOLEH diubah oleh siapa pun lewat client SDK.
+    match /meta/owner_lock {
+      allow get: if isSignedIn();
+      allow create: if isSignedIn() && !exists(/databases/$(database)/documents/meta/owner_lock);
+      allow update, delete: if false;
+    }
+
+    // ---------- users/{uid} ----------
+    match /users/{uid} {
+      allow get: if isSelf(uid) || isOwner();
+      // list (mis. layar "Manajemen Tim") cuma untuk owner
+      allow list: if isOwner();
+
+      // Membuat profil sendiri: role self-serve yang boleh dipilih user di form signup
+      // adalah 'buyer' atau 'reseller' (lihat <select id="fRole">). Role 'owner' HANYA
+      // untuk akun pertama, tepat ketika meta/owner_lock belum diklaim (mengikuti logika
+      // transaction di klien). Role 'gudang' tidak pernah bisa self-create — cuma owner
+      // yang menetapkannya lewat layar Tim (lihat rule update di bawah).
+      allow create: if isSelf(uid) &&
+        (
+          request.resource.data.role in ['buyer', 'reseller'] ||
+          (request.resource.data.role == 'owner' &&
+           !exists(/databases/$(database)/documents/meta/owner_lock))
+        ) &&
+        request.resource.data.wallet_balance == 0 &&
+        request.resource.data.wallet_held == 0;
+
+      // User sendiri boleh update profil (name/phone) TAPI TIDAK BOLEH ubah role.
+      allow update: if isOwner() ||
+        (isSelf(uid) && unchangedExcept(['name','phone'])) ||
+        // PHASE 2: pengajuan withdrawal (openWithdrawModal) HANYA menaikkan wallet_held
+        // (dana ditahan) — wallet_balance TIDAK berkurang di sini. wallet_balance baru
+        // berkurang saat owner approve (lihat wallet_tx & branch isOwner() di atas).
+        // wallet_held baru tidak boleh melebihi wallet_balance, supaya "tersedia"
+        // (balance - held) tidak pernah negatif.
+        (isSelf(uid) && unchangedExcept(['wallet_held']) &&
+         request.resource.data.wallet_held > resource.data.wallet_held &&
+         request.resource.data.wallet_held <= resource.data.wallet_balance) ||
+        // Commission crediting dari completeOrder(): siapa pun yang menandai order
+        // Shipped->Completed menaikkan wallet_balance RESELLER order tsb (bukan
+        // wallet_balance dirinya sendiri).
+        // BATASAN JUJUR: rules TIDAK bisa memastikan kenaikan ini benar-benar terikat
+        // ke order tertentu & nominalnya cocok — users/{uid} tidak membawa order_id
+        // yang bisa dicocokkan seperti pada wallet_tx di atas. Ini gap nyata dari
+        // arsitektur client-only: cara paling aman menutupnya adalah pindahkan
+        // penambahan wallet_balance ke Cloud Function trigger yang mendengarkan
+        // pembuatan wallet_tx (type:'credit') dan menjumlahkannya sendiri di server —
+        // sehingga client TIDAK PERNAH menulis wallet_balance langsung selain via
+        // debit withdrawal miliknya sendiri.
+        (isSignedIn() && !isSelf(uid) && unchangedExcept(['wallet_balance']) &&
+         request.resource.data.wallet_balance > resource.data.wallet_balance);
+
+      allow delete: if false; // jangan hard-delete user; nonaktifkan lewat field kalau perlu
+    }
+
+    // ---------- users/{uid}/wallet_tx/{txId} ----------
+    match /users/{uid}/wallet_tx/{txId} {
+      allow get: if isSelf(uid) || isOwner();
+      allow list: if isSelf(uid) || isOwner();
+
+      // Reseller mengajukan withdrawal untuk dirinya sendiri — nominal tidak boleh
+      // melebihi saldo TERSEDIA (balance - held) saat ini, dicek lewat get() (state
+      // sebelum transaction ini commit, sama seperti kenaikan wallet_held-nya sendiri).
+      allow create: if isSelf(uid) &&
+        request.resource.data.type == 'withdraw' &&
+        request.resource.data.status == 'pending' &&
+        request.resource.data.amount > 0 &&
+        request.resource.data.amount <= (
+          get(/databases/$(database)/documents/users/$(uid)).data.wallet_balance -
+          get(/databases/$(database)/documents/users/$(uid)).data.wallet_held
+        );
+
+      // Kredit komisi HANYA boleh dibuat bersamaan dengan order terkait yang SEDANG
+      // berstatus 'Shipped' (dan berpindah ke 'Completed' lewat write orders/{orderId}
+      // pada transaction yang sama — lihat catatan di bawah).
+      // PENTING: get() di dalam rules membaca state SEBELUM transaction ini commit,
+      // jadi yang dicek adalah status LAMA ('Shipped'), bukan status baru ('Completed')
+      // yang sedang ditulis di dokumen order pada transaction yang sama.
+      allow create: if isSignedIn() &&
+        request.resource.data.type == 'credit' &&
+        request.resource.data.status == 'settled' &&
+        exists(/databases/$(database)/documents/orders/$(request.resource.data.order_id)) &&
+        get(/databases/$(database)/documents/orders/$(request.resource.data.order_id)).data.reseller_id == uid &&
+        get(/databases/$(database)/documents/orders/$(request.resource.data.order_id)).data.status == 'Shipped';
+      // BATASAN: rules ini tidak memvalidasi request.resource.data.amount sama persis
+      // dengan total commission_amount×qty di order (butuh sum atas array, tidak
+      // praktis di rules). Kalau nominal ini krusial, pindahkan completeOrder() ke
+      // Cloud Function trigger onUpdate(orders/{id}) yang menghitung & menulis
+      // wallet_tx sendiri — client tidak lagi menulis wallet_tx credit sama sekali.
+
+      // Approve/reject/pencairan withdrawal: hanya owner yang boleh ubah status.
+      allow update: if isOwner() && unchangedExcept(['status','processed_at','processed_note']);
+      allow delete: if false;
+    }
+
+    // ---------- products/{productId} ----------
+    match /products/{productId} {
+      allow get, list: if true; // katalog publik
+      allow create, delete: if isOwner();
+      allow update: if isOwner();
+
+      match /variants/{variantId} {
+        allow get, list: if true; // dibutuhkan untuk swatch stok yang dilihat semua role
+
+        // Owner: bebas ubah semua field (harga di produk induk, sku, dll ada di
+        // dokumen produk — di sini varian umumnya cuma stok, warna, sku).
+        allow create, delete: if isOwner();
+        allow update: if isOwner() ||
+          // Gudang: HANYA boleh ubah stock_physical (stepper stok & bulk import).
+          (isGudang() && unchangedExcept(['stock_physical'])) ||
+          // Signed-in user manapun (buyer/reseller checkout): HANYA boleh menaikkan
+          // atau menurunkan stock_reserved — dipakai submitOrder/cancelOrder/timer.
+          // CATATAN: rules tidak bisa memastikan besarnya perubahan == qty di order
+          // yang bersangkutan tanpa Cloud Function; ini baseline minimum yang
+          // mencegah field lain (harga, stock_physical) ikut disentuh dari sini.
+          (isSignedIn() && unchangedExcept(['stock_reserved']));
+      }
+    }
+
+    // ---------- orders/{orderId} ----------
+    match /orders/{orderId} {
+      allow get: if isSignedIn() &&
+        (resource.data.user_id == request.auth.uid ||
+         resource.data.reseller_id == request.auth.uid ||
+         isStaff());
+      // list/query: dibatasi lagi lewat query di klien (mis. where user_id==uid);
+      // rules tetap menolak baca dokumen yang bukan miliknya meski query longgar.
+      //
+      // PHASE 4 (jujur, sama seperti catatan di atas file ini): rule `list` di bawah ini
+      // TIDAK bisa memvalidasi bahwa query yang dikirim klien benar-benar sudah difilter
+      // per user_id/reseller_id/status — Security Rules bahasa standar tidak punya cara
+      // memeriksa isi WHERE clause dari sebuah query list. src/services/sync.js SEKARANG
+      // sudah mengirim query yang dipersempit per role (lihat komentar di sana), jadi UI
+      // normal tidak lagi menarik data milik orang lain ke browser. TAPI seseorang yang
+      // sengaja memanggil Firestore SDK langsung dari console browser (bukan lewat UI ini)
+      // masih bisa query `orders` tanpa filter dan mendapat semua dokumen, karena rule ini
+      // masih `isSignedIn()`. Penutupan yang benar-benar aman butuh salah satu: (a) pindahkan
+      // data order ke subcollection per user (users/{uid}/orders, atau
+      // users/{uid}/orders_as_reseller) supaya path dokumennya sendiri yang membatasi akses,
+      // atau (b) baca lewat Cloud Function/callable yang menegakkan filter di server. Belum
+      // dikerjakan di iterasi ini — cuma perbaikan sisi klien (bandwidth & UX), bukan
+      // penutupan celah keamanan sepenuhnya.
+      allow list: if isSignedIn();
+
+      // Buat order baru: HARUS atas nama diri sendiri, status awal WAJIB
+      // 'Pending Payment' & payment_status 'Unpaid' (mengikuti submitOrder()).
+      allow create: if isSignedIn() &&
+        request.resource.data.user_id == request.auth.uid &&
+        request.resource.data.status == 'Pending Payment' &&
+        request.resource.data.payment_status == 'Unpaid' &&
+        request.resource.data.items.size() > 0;
+
+      // Update status: field items & total_amount tidak boleh berubah lagi
+      // setelah dibuat (mencegah tampering harga pasca-order), oleh siapa pun
+      // termasuk owner — kalau perlu koreksi harga, batalkan & buat order baru.
+      allow update: if request.resource.data.items == resource.data.items &&
+        request.resource.data.total_amount == resource.data.total_amount &&
+        (
+          isStaff() ||
+          // Buyer/reseller pemilik order: hanya boleh transisi dari status
+          // 'Pending Payment' (submit bukti bayar / batalkan sendiri).
+          (resource.data.user_id == request.auth.uid &&
+           resource.data.status == 'Pending Payment' &&
+           request.resource.data.status in ['Payment Submitted', 'Cancelled']) ||
+          // Buyer/reseller/owner boleh menandai Shipped -> Completed (terima barang).
+          (resource.data.status == 'Shipped' &&
+           request.resource.data.status == 'Completed' &&
+           (resource.data.user_id == request.auth.uid || resource.data.reseller_id == request.auth.uid))
+        );
+
+      allow delete: if false;
+    }
+  }
+}

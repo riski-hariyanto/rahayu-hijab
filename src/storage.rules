@@ -1,0 +1,84 @@
+rules_version = '2';
+
+// =====================================================================
+// FIREBASE STORAGE SECURITY RULES — Hijab Ayu Reseller & Stock Portal
+// Melengkapi firestore.rules — RBAC yang sama (baca role dari koleksi
+// `users`) dipakai di sini lewat firestore.get() (cross-service rules,
+// otomatis tersedia kalau Firestore & Storage ada di project Firebase
+// yang sama, tidak perlu setup tambahan), supaya "siapa boleh apa"
+// tidak didefinisikan dua kali dengan logika yang bisa berbeda.
+//
+// CARA PASANG:
+//   1. Firebase Console -> Storage -> Rules -> tempel isi file ini -> Publish
+//   2. Atau lewat Firebase CLI: `firebase deploy --only storage`
+//      (project ini belum punya firebase.json — tambahkan dulu section
+//      "storage": { "rules": "src/storage.rules" } di sana kalau mau
+//      deploy lewat CLI, atau tempel manual lewat Console seperti di atas)
+//
+// BATASAN JUJUR (sama semangatnya dengan catatan di firestore.rules):
+//   - Rules ini membatasi SIAPA boleh baca/tulis path storage tertentu,
+//     tapi tidak memvalidasi ISI file (mis. bukan gambar palsu berlabel
+//     .jpg). contentType check di bawah cuma baca header yang dikirim
+//     klien, bukan memindai byte filenya.
+//   - payment_proofs sengaja tidak bisa dihapus siapa pun (allow delete:
+//     false) supaya tetap ada jejak audit walau order-nya nanti dibatalkan.
+// =====================================================================
+
+service firebase.storage {
+  match /b/{bucket}/o {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+    function myRole() {
+      return isSignedIn()
+        ? firestore.get(/databases/(default)/documents/users/$(request.auth.uid)).data.role
+        : null;
+    }
+    function isOwner() { return isSignedIn() && myRole() == 'owner'; }
+    function isStaff() { return isSignedIn() && myRole() in ['owner', 'gudang']; }
+    function isImageUnder5MB() {
+      return request.resource.size < 5 * 1024 * 1024 &&
+        request.resource.contentType.matches('image/.*');
+    }
+
+    // ---------- products/{productId}/{fileName} ----------
+    // Foto produk — dibaca publik (katalog buyer belum login pun bisa lihat produk,
+    // sama seperti rule Firestore products/{id} allow get,list: if true).
+    // Ditulis/dihapus HANYA owner, sesuai productModal.js yang cuma dipanggil dari
+    // produkAdmin.js (layar khusus owner).
+    match /products/{productId}/{fileName} {
+      allow read: if true;
+      allow write: if isOwner() && isImageUnder5MB();
+      allow delete: if isOwner();
+    }
+
+    // ---------- payment_proofs/{orderId}/{fileName} ----------
+    // Foto bukti transfer — TIDAK publik (bisa memuat info rekening pribadi buyer).
+    // canAccessOrder() dipanggil sekali lewat `let` di masing-masing allow, bukan
+    // di-inline berkali-kali, supaya firestore.get() (baca berbayar) tidak terpanggil
+    // berulang untuk satu request yang sama.
+    match /payment_proofs/{orderId}/{fileName} {
+      function orderDoc() {
+        return firestore.get(/databases/(default)/documents/orders/$(orderId)).data;
+      }
+      // Baca: pemilik order, reseller yang dapat komisi dari order itu, atau staff.
+      allow read: if isSignedIn() && (
+        let od = orderDoc();
+        od.user_id == request.auth.uid || od.reseller_id == request.auth.uid || isStaff()
+      );
+      // Tulis: HANYA pemilik order, dan HANYA selagi order masih 'Pending Payment' —
+      // sesuai alur submitPaymentProof() (upload terjadi tepat sebelum transisi status).
+      allow write: if isSignedIn() && (
+        let od = orderDoc();
+        od.user_id == request.auth.uid && od.status == 'Pending Payment'
+      ) && isImageUnder5MB();
+      allow delete: if false; // jejak audit bukti transfer tidak boleh hilang
+    }
+
+    // default: tolak semua path yang tidak match rule spesifik di atas
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}
